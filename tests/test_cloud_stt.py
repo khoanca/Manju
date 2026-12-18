@@ -140,6 +140,40 @@ def test_utterances_split_on_gap_and_speaker_kept(run_live):
     assert worker.last_final_end_ms == 1800
 
 
+def test_utterance_splits_on_speaker_change_without_gap(run_live):
+    # Nói nối nhau, không có khoảng lặng: đổi speaker vẫn phải là câu mới.
+    script = [
+        {"tokens": [tok("anh xong chưa ", 0, 600, speaker="1"),
+                    tok("xong rồi", 650, 1100, speaker="2")]},
+    ]
+    _, _, _, finals, errors = run_live(script)
+    assert errors == []
+    assert finals == [("anh xong chưa", 0, "1"), ("xong rồi", 650, "2")]
+
+
+def test_tokens_to_segments_groups_by_speaker_and_gap():
+    tokens = [
+        tok("xin ", 0, 200, speaker="1"), tok("chào", 200, 400, speaker="1"),
+        tok(" chào anh", 450, 900, speaker="2"),
+        tok(" bắt đầu", 2000, 2400, speaker="2"),  # gap >= 700ms → câu mới
+    ]
+    assert cloud_stt.tokens_to_segments(tokens) == [
+        {"start": 0.0, "end": 0.4, "text": "xin chào", "spk": 0, "speaker": "1"},
+        {"start": 0.45, "end": 0.9, "text": "chào anh", "spk": 1, "speaker": "2"},
+        {"start": 2.0, "end": 2.4, "text": "bắt đầu", "spk": 1, "speaker": "2"},
+    ]
+
+
+def test_labeled_text_merges_turns_and_skips_single_speaker():
+    segs = [
+        {"text": "xin chào", "spk": 0}, {"text": "chào anh", "spk": 1},
+        {"text": "bắt đầu nhé", "spk": 1},
+    ]
+    assert cloud_stt.labeled_text(segs) == "Người 1: xin chào\nNgười 2: chào anh bắt đầu nhé"
+    assert cloud_stt.labeled_text([{"text": "một mình", "spk": 0}]) is None
+    assert cloud_stt.labeled_text([{"text": "không nhãn"}]) is None
+
+
 def test_partial_mixes_final_and_nonfinal(run_live):
     script = [
         {"tokens": [tok("xin ", 0, 200), tok("ch", 200, 300, final=False)]},
@@ -206,7 +240,7 @@ def _async_handler(state: dict, *, fail_poll=False):
                 return httpx.Response(200, json={"status": "error", "message": "hỏng"})
             return httpx.Response(200, json={"status": "completed"})
         if method == "GET" and path == "/transcriptions/t1/transcript":
-            return httpx.Response(200, json={"text": "bản chuẩn hơn"})
+            return httpx.Response(200, json=state.get("transcript", {"text": "bản chuẩn hơn"}))
         if method == "DELETE":
             return httpx.Response(200, json={})
         return httpx.Response(404)
@@ -229,12 +263,31 @@ def test_async_full_lifecycle_deletes_remote(tmp_path, monkeypatch):
         wav, cloud_stt.AsyncJobSpec(language="vi", context={"terms": ["Claude"]}),
         client=_mock_client(state),
     )
-    assert text == "bản chuẩn hơn"
+    assert text.text == text.plain == "bản chuẩn hơn"
+    assert text.segments == [] and text.speaker_map is None
     assert state["job"]["model"] == cloud_stt.ASYNC_MODEL
     assert state["job"]["context"] == {"terms": ["Claude"]}
     # Privacy FR-10: xóa cả transcription lẫn file sau khi nhận.
     assert ("DELETE", "/transcriptions/t1") in state["calls"]
     assert ("DELETE", "/files/f1") in state["calls"]
+
+
+def test_async_returns_speaker_segments_and_labeled_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("SONIOX_API_KEY", "k")
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFFfake")
+    state: dict = {"transcript": {
+        "text": "xin chào chào anh",
+        "tokens": [tok("xin chào", 0, 400, speaker="1"), tok(" chào anh", 450, 900, speaker="2")],
+    }}
+    res = cloud_stt.transcribe_file_async(
+        wav, cloud_stt.AsyncJobSpec(language="vi"), client=_mock_client(state)
+    )
+    assert state["job"]["enable_speaker_diarization"] is True
+    assert res.plain == "xin chào chào anh"
+    assert res.text == "Người 1: xin chào\nNgười 2: chào anh"
+    assert [s["spk"] for s in res.segments] == [0, 1]
+    assert res.speaker_map == {"0": None, "1": None}
 
 
 def test_async_error_still_deletes_remote(tmp_path, monkeypatch):

@@ -227,7 +227,7 @@ def run_soniox_async(path: Path, _key: str) -> str:
     """Async production: `app.cloud_stt.transcribe_file_async` (stt-async-v6) —
     upload → poll → text, LUÔN xóa file/transcription phía Soniox khi xong."""
     spec = cloud_stt.AsyncJobSpec(language="vi", timeout_s=POLL_TIMEOUT_S)
-    return cloud_stt.transcribe_file_async(path, spec)
+    return cloud_stt.transcribe_file_async(path, spec).plain
 
 
 def run_deepgram(path: Path, key: str) -> str:

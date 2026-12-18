@@ -218,6 +218,7 @@ async function startLiveDirect(meta){
     onPartial: (text, utt) => handleLiveMsg({ type: "partial", utt, text }),
     onFinal: (u) => {
       handleLiveMsg({ type: "final", utt: u.utt, text: u.text });
+      if (u.speaker != null && Number(u.speaker) >= 1) handleLiveMsg({ type: "speaker", utt: u.utt, name: "Người " + Number(u.speaker) });
       if (!live) return;
       live.pendingUtts.set(u.utt, u);
       live.conn.sendJSON({ type: "utt", ...u });

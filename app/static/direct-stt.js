@@ -128,11 +128,15 @@ class SonioxDirect {
     this.lastFinalEndMs = Math.max(this.lastFinalEndMs, end);
     if (text.trim() === "<end>"){ this._flush(); return false; }
     const u = this.utt;
+    const spk = tok.speaker != null ? String(tok.speaker) : null;
     const gapBreak = u.endMs >= 0 && start - u.endMs >= SONIOX_GAP_MS;
     const longBreak = u.startMs >= 0 && end - u.startMs >= SONIOX_MAX_UTT_MS;
-    if (u.tokens.length && (gapBreak || longBreak)) this._flush();
+    // Đổi người nói = ranh giới câu (họp nói nối nhau không có khoảng lặng).
+    const spkBreak = spk !== null && u.speaker !== null && spk !== u.speaker;
+    if (u.tokens.length && (gapBreak || longBreak || spkBreak)) this._flush();
     const cur = this.utt;
-    if (!cur.tokens.length){ cur.startMs = start; cur.speaker = tok.speaker != null ? String(tok.speaker) : null; }
+    if (cur.speaker === null && spk !== null) cur.speaker = spk;
+    if (!cur.tokens.length) cur.startMs = start;
     cur.tokens.push(tok);
     cur.endMs = Math.max(cur.endMs, end);
     return !!text;
