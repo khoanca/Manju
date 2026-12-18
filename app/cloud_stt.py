@@ -267,14 +267,13 @@ class SonioxLive:
             self._flush_utt()
             return False
         utt = self._utt
-        gap_break = utt.end_ms >= 0 and start - utt.end_ms >= UTT_GAP_MS
-        long_break = utt.start_ms >= 0 and end - utt.start_ms >= MAX_UTT_MS
-        if utt.tokens and (gap_break or long_break):
+        if utt.tokens and _should_break(utt, tok, start, end):
             self._flush_utt()
             utt = self._utt
+        if utt.speaker is None and tok.get("speaker") is not None:
+            utt.speaker = str(tok["speaker"])
         if not utt.tokens:
             utt.start_ms = start
-            utt.speaker = tok.get("speaker")
         utt.tokens.append(tok)
         utt.end_ms = max(utt.end_ms, end)
         return bool(text)
@@ -306,6 +305,92 @@ class SonioxLive:
             self.spec.on_final(text, max(utt.start_ms, 0), utt.speaker)
         except Exception:  # noqa: BLE001
             pass
+
+
+def _should_break(utt: _UttState, tok: dict, start: int, end: int) -> bool:
+    """Chốt utterance khi lặng >= UTT_GAP_MS, dài quá MAX_UTT_MS, hoặc ĐỔI NGƯỜI
+    NÓI — họp nói nối nhau không có khoảng lặng thì speaker là ranh giới duy nhất."""
+    spk = tok.get("speaker")
+    if spk is not None and utt.speaker is not None and str(spk) != utt.speaker:
+        return True
+    if utt.end_ms >= 0 and start - utt.end_ms >= UTT_GAP_MS:
+        return True
+    return utt.start_ms >= 0 and end - utt.start_ms >= MAX_UTT_MS
+
+
+# ── Speaker: Soniox "1","2",… → spk 0,1,… (cùng quy ước lớp speaker/UI) ────
+
+
+def speaker_index(raw: object) -> int | None:
+    """Soniox đánh số speaker từ "1" (chuỗi); UI/speaker_map dùng `spk` int từ 0."""
+    try:
+        idx = int(str(raw)) - 1
+    except (TypeError, ValueError):
+        return None
+    return idx if idx >= 0 else None
+
+
+def speaker_map(segments: list[dict]) -> dict | None:
+    """{str(spk): None} cho mỗi người nói — chờ user đặt tên (như pass 3 local)."""
+    clusters = sorted({s["spk"] for s in segments if s.get("spk") is not None})
+    return {str(c): None for c in clusters} or None
+
+
+def labeled_text(
+    segments: list[dict], clean: Callable[[str], str] = lambda s: s
+) -> str | None:
+    """Text chính dạng lượt nói: "Người 1: …" mỗi lượt một dòng, gộp câu liền
+    nhau cùng người. None khi < 2 người nói (giữ text phẳng như cũ)."""
+    turns: list[tuple[int | None, list[str]]] = []
+    for seg in segments:
+        spk = seg.get("spk")
+        if turns and turns[-1][0] == spk:
+            turns[-1][1].append(seg["text"])
+        else:
+            turns.append((spk, [seg["text"]]))
+    if len({spk for spk, _ in turns if spk is not None}) < 2:
+        return None
+    lines = []
+    for spk, parts in turns:
+        body = clean(" ".join(parts)).strip()
+        if body:
+            lines.append(f"Người {spk + 1}: {body}" if spk is not None else body)
+    return "\n".join(lines)
+
+
+def tokens_to_segments(tokens: Iterable[dict]) -> list[dict]:
+    """Token async → segment [{start,end,text,spk,speaker}] (giây), cùng luật
+    tách như realtime. `speaker` giữ nhãn gốc Soniox cho MessUp."""
+    segs: list[dict] = []
+    utt = _UttState()
+
+    def flush() -> None:
+        text = "".join(str(t.get("text") or "") for t in utt.tokens).strip()
+        if text:
+            seg: dict = {"start": round(utt.start_ms / 1000, 2),
+                         "end": round(utt.end_ms / 1000, 2), "text": text}
+            spk = speaker_index(utt.speaker)
+            if spk is not None:
+                seg.update(spk=spk, speaker=utt.speaker)
+            segs.append(seg)
+
+    for tok in tokens:
+        text = str(tok.get("text") or "")
+        start = int(tok.get("start_ms") or 0)
+        end = int(tok.get("end_ms") or start)
+        if text.strip() == "<end>":
+            continue
+        if utt.tokens and _should_break(utt, tok, start, end):
+            flush()
+            utt = _UttState()
+        if utt.speaker is None and tok.get("speaker") is not None:
+            utt.speaker = str(tok["speaker"])
+        if not utt.tokens:
+            utt.start_ms = start
+        utt.tokens.append(tok)
+        utt.end_ms = max(utt.end_ms, end)
+    flush()
+    return segs
 
 
 def rt_config(language: str, context: dict | None) -> dict:
@@ -361,6 +446,20 @@ def create_temporary_key(
 
 
 @dataclass(frozen=True)
+class AsyncTranscript:
+    """Kết quả async: `text` (lượt nói "Người N: …" khi >= 2 người, else phẳng)
+    + `segments` có `spk` cho UI/speaker_map + `plain` (không nhãn — đo WER)."""
+
+    text: str
+    plain: str
+    segments: list[dict]
+
+    @property
+    def speaker_map(self) -> dict | None:
+        return speaker_map(self.segments)
+
+
+@dataclass(frozen=True)
 class AsyncJobSpec:
     language: str
     context: dict | None = None
@@ -375,7 +474,7 @@ def _client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:
 
 def transcribe_file_async(
     path: Path, spec: AsyncJobSpec, client: httpx.Client | None = None
-) -> str:
+) -> AsyncTranscript:
     """Upload WAV → stt-async-v6 → poll → text. LUÔN xóa file + transcription
     phía Soniox trước khi trả (kể cả khi lỗi) — audio không được nằm lại cloud."""
     with path.open("rb") as f:
@@ -384,7 +483,7 @@ def transcribe_file_async(
 
 def transcribe_bytes_async(
     data: Any, filename: str, spec: AsyncJobSpec, client: httpx.Client | None = None
-) -> str:
+) -> AsyncTranscript:
     """Như transcribe_file_async nhưng nhận bytes/file-like trong RAM — FR-11
     upload enterprise không ghi audio ra đĩa server (US-904)."""
     key = api_key()
@@ -417,7 +516,7 @@ def transcribe_bytes_async(
 
 def _poll_transcript(
     http: httpx.Client, headers: dict, tid: str, timeout_s: float
-) -> str:
+) -> AsyncTranscript:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         r = http.get(f"/transcriptions/{tid}", headers=headers)
@@ -426,15 +525,18 @@ def _poll_transcript(
         if status == "completed":
             tr = http.get(f"/transcriptions/{tid}/transcript", headers=headers)
             tr.raise_for_status()
-            body = tr.json()
-            text = body.get("text") or "".join(
-                t.get("text", "") for t in body.get("tokens", [])
-            )
-            return str(text).strip()
+            return _to_result(tr.json())
         if status == "error":
             raise CloudError(f"job async lỗi: {r.json()}")
         time.sleep(POLL_INTERVAL_S)
     raise CloudError(f"job async quá {timeout_s:.0f}s chưa xong")
+
+
+def _to_result(body: dict) -> AsyncTranscript:
+    tokens = body.get("tokens") or []
+    plain = str(body.get("text") or "".join(str(t.get("text") or "") for t in tokens)).strip()
+    segments = tokens_to_segments(tokens)
+    return AsyncTranscript(text=labeled_text(segments) or plain, plain=plain, segments=segments)
 
 
 def _delete_remote(

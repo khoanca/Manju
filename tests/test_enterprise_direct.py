@@ -42,14 +42,16 @@ def test_direct_session_groups_utts_and_saves_without_audio(ent):
     assert tid is not None and s.shutdown() == tid  # idempotent
     data = db.read_transcript(tid)
     assert data is not None
-    assert data["text"] == "xin chào deploy model"
+    # 2 người nói → text chính theo lượt, segment có `spk` cho chip người nói.
+    assert data["text"] == "Người 1: xin chào\nNgười 2: deploy model"
     assert data["owner_id"] == "u-1"
     assert data["audio"] is None
     assert data["duration"] == 2.4
     assert data["segments"] == [
-        {"start": 0.0, "end": 0.9, "text": "xin chào", "speaker": "1"},
-        {"start": 1.5, "end": 2.4, "text": "deploy model", "speaker": "2"},
+        {"start": 0.0, "end": 0.9, "text": "xin chào", "speaker": "1", "spk": 0},
+        {"start": 1.5, "end": 2.4, "text": "deploy model", "speaker": "2", "spk": 1},
     ]
+    assert data["speaker_map"] == {"0": None, "1": None}
     assert data["model"] == "stt-rt-v6"
 
 

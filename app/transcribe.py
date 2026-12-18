@@ -132,9 +132,10 @@ def _process_cloud(job_id: str, audio_path: Path, spec: JobSpec) -> None:
     _update(job_id, status="running", progress=0.1)
     glossary = corrections.build_bias(spec.prompt)
     context = cloud_stt.build_context(glossary, corrections.top_pairs(200))
-    text = cloud_stt.transcribe_file_async(
+    res = cloud_stt.transcribe_file_async(
         audio_path, cloud_stt.AsyncJobSpec(language=spec.language, context=context)
     )
+    text = res.text
     if not text:
         raise cloud_stt.CloudError("transcript async rỗng")
     _update(job_id, text=text, progress=0.8)
@@ -149,6 +150,8 @@ def _process_cloud(job_id: str, audio_path: Path, spec: JobSpec) -> None:
         text=full_text,
         model_name=cloud_stt.ASYNC_MODEL,
         raw_text=text if full_text != text else None,
+        segments=res.segments or None,
+        speaker_map=res.speaker_map,
         audio_path=audio_path,
     ))
     _update(job_id, status="done", text=full_text, progress=1.0, transcript_id=transcript_id)
@@ -343,9 +346,10 @@ def _process_cloud_bytes(job_id: str, data: bytes, spec: JobSpec, owner_id: str 
     _update(job_id, status="running", progress=0.1)
     glossary = corrections.build_bias(spec.prompt)
     context = cloud_stt.build_context(glossary, corrections.top_pairs(200))
-    text = cloud_stt.transcribe_bytes_async(
+    res = cloud_stt.transcribe_bytes_async(
         io.BytesIO(data), spec.filename, cloud_stt.AsyncJobSpec(language=spec.language, context=context)
     )
+    text = res.text
     if not text:
         raise cloud_stt.CloudError("transcript async rỗng")
     _update(job_id, text=text, progress=0.8)
@@ -359,6 +363,8 @@ def _process_cloud_bytes(job_id: str, data: bytes, spec: JobSpec, owner_id: str 
         text=full_text,
         model_name=cloud_stt.ASYNC_MODEL,
         raw_text=text if full_text != text else None,
+        segments=res.segments or None,
+        speaker_map=res.speaker_map,
         audio_path=None,
         owner_id=owner_id,
     ))

@@ -60,16 +60,20 @@ class DirectSession:
         with self._lock:
             order = sorted(self.utts)
             items = [self.utts[k] for k in order]
-        text = engines.collapse_loops(" ".join(u["text"] for u in items)).strip()
         segments = [
             {
                 "start": round(u["start_ms"] / 1000.0, 2),
                 "end": round(u["end_ms"] / 1000.0, 2),
                 "text": u["text"],
+                # `speaker` = nhãn gốc Soniox (MessUp); `spk` = cụm 0-based cho UI/speaker_map.
                 **({"speaker": u["speaker"]} if u["speaker"] else {}),
+                **_spk(u["speaker"]),
             }
             for u in items
         ]
+        text = cloud_stt.labeled_text(segments, engines.collapse_loops) or engines.collapse_loops(
+            " ".join(u["text"] for u in items)
+        ).strip()
         duration = max((u["end_ms"] for u in items), default=0) / 1000.0
         return text, segments, duration
 
@@ -105,10 +109,16 @@ class DirectSession:
             model_name=cloud_stt.RT_MODEL,
             raw_text=raw if raw != text else None,
             segments=segments,
+            speaker_map=cloud_stt.speaker_map(segments),
             audio_path=None,
             owner_id=self.owner_id,
         ))
         return self.saved_tid
+
+
+def _spk(raw: object) -> dict:
+    idx = cloud_stt.speaker_index(raw)
+    return {"spk": idx} if idx is not None else {}
 
 
 # ── Resume ─────────────────────────────────────────────────────────────────

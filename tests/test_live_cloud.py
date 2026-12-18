@@ -140,7 +140,7 @@ def test_relisten_replaces_text_keeps_live_raw(make_online, monkeypatch):
 
     def fake_async(path, spec, client=None):
         calls.append((path, spec.language))
-        return "bản async chuẩn hơn"
+        return cloud_stt.AsyncTranscript("bản async chuẩn hơn", "bản async chuẩn hơn", [])
 
     monkeypatch.setattr(cloud_stt, "transcribe_file_async", fake_async)
     tid = session.shutdown()
@@ -152,6 +152,21 @@ def test_relisten_replaces_text_keeps_live_raw(make_online, monkeypatch):
     row = db.read_transcript(tid)
     assert row is not None and row["raw_text"] == "bản live"
     assert (transcribe.TRANSCRIPTS / f"{tid}.txt").read_text() == "bản async chuẩn hơn"
+
+
+def test_cloud_speakers_reach_saved_segments_and_text(make_online):
+    session, _, sent = make_online([{"tokens": [
+        tok("anh xong chưa ", 0, 600, speaker="1"), tok("xong rồi", 650, 1100, speaker="2"),
+    ]}])
+    tid = session.shutdown()
+    assert tid is not None
+    row = db.read_transcript(tid)
+    assert row is not None
+    assert row["text"] == "Người 1: anh xong chưa\nNgười 2: xong rồi"
+    assert [s.get("spk") for s in row["segments"]] == [0, 1]
+    assert row["speaker_map"] == {"0": None, "1": None}
+    # Live UI nhận nhãn người nói từng câu.
+    assert [m["name"] for m in sent if m.get("type") == "speaker"] == ["Người 1", "Người 2"]
 
 
 def test_relisten_respects_toggle_off(make_online, monkeypatch):

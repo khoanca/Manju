@@ -144,6 +144,7 @@ class LiveSession:
         self.saved_tid: str | None = None
         self._saved_text = ""
         self.utt_start: dict[int, float] = {}  # mốc bắt đầu mỗi câu (giây, tính từ đầu phiên)
+        self.utt_spk: dict[int, int] = {}  # người nói mỗi câu (chỉ nhánh Soniox)
         # US-813: denoise opt-in — chỉ thread decode đụng _clean (không cần lock);
         # bản WAV lưu vẫn là raw (feed ghi thẳng), artifact không dính vào file.
         self._denoiser: denoise.StreamDenoiser | None = None
@@ -511,6 +512,10 @@ class LiveSession:
             meta["speaker"] = speaker
         self.raw_meta[utt] = meta
         self._send({"type": "final", "utt": utt, "text": text})
+        spk = cloud_stt.speaker_index(speaker)
+        if spk is not None:
+            self.utt_spk[utt] = spk
+            self._send({"type": "speaker", "utt": utt, "name": f"Người {spk + 1}"})
         self._queue_correction(utt, text, ())
         # Buffer chỉ để fallback — trim phần cloud đã chốt kẻo phình vô hạn
         # (~115MB/giờ PCM). rx thread là dropper duy nhất khi decode loop chưa chạy.
@@ -566,13 +571,18 @@ class LiveSession:
             if path is None or not path.exists():
                 return  # client mỏng giữ audio trong OPFS — không có gì để nghe lại
             context = cloud_stt.build_context(self.glossary, corrections.top_pairs(200))
-            text = cloud_stt.transcribe_file_async(
+            res = cloud_stt.transcribe_file_async(
                 path, cloud_stt.AsyncJobSpec(language=self.language, context=context)
             )
+            text = res.text
             if not text or text == self._saved_text:
                 return
             live_text, _raw, segments = self._render()
-            db.update_live_text(tid, text, live_text or None, segments)
+            # Bản async thành bản chính — segment + người nói lấy theo async luôn
+            # (không thì text chính mất nhãn người nói, segment lệch với text).
+            db.update_live_text(tid, text, live_text or None, res.segments or segments)
+            if res.segments:
+                db.update_speaker_layer(tid, res.segments, res.speaker_map)
             (transcribe.TRANSCRIPTS / f"{tid}.txt").write_text(text, encoding="utf-8")
             self._saved_text = text
         except Exception:  # noqa: BLE001 — re-listen lỗi thì giữ bản live
@@ -652,13 +662,17 @@ class LiveSession:
         4×NYE, live-2341) lọt ngưỡng per-segment; collapse_loops trên chuỗi đã
         nối bắt được (tất định, không đụng câu thật). Xem app/cleanup.py."""
         order = sorted(self.sentences)
-        text = engines.collapse_loops(" ".join(self.sentences[k] for k in order)).strip()
         raw = " ".join(self.raw_sentences[k] for k in order).strip()
         # Từng câu kèm mốc thời gian (giây từ đầu phiên) → history xem chi tiết đoạn.
+        # Nhánh Soniox có người nói → segment mang `spk` + text chính theo lượt nói.
         segments = [
-            {"start": round(self.utt_start.get(k, 0.0), 2), "text": self.sentences[k]}
+            {"start": round(self.utt_start.get(k, 0.0), 2), "text": self.sentences[k],
+             **({"spk": self.utt_spk[k]} if k in self.utt_spk else {})}
             for k in order
         ]
+        text = cloud_stt.labeled_text(segments, engines.collapse_loops) or engines.collapse_loops(
+            " ".join(self.sentences[k] for k in order)
+        ).strip()
         return text, raw, segments
 
     def _persist_late_correction(self) -> None:
@@ -712,6 +726,7 @@ class LiveSession:
             model_name=self.model_name,
             raw_text=raw if raw != text else None,
             segments=segments,
+            speaker_map=cloud_stt.speaker_map(segments),
             audio_path=wav_path,
             raw_segments=raw_segments,
         ))
